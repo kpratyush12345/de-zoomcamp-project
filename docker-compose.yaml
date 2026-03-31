@@ -1,0 +1,158 @@
+services:
+
+  redpanda:
+    image: redpandadata/redpanda:v25.3.9
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp 1
+      - --memory 1G
+      - --reserve-memory 0M
+      - --node-id 0
+      - --check=false
+      - --kafka-addr PLAINTEXT://0.0.0.0:9092,OUTSIDE://0.0.0.0:29092
+      - --advertise-kafka-addr PLAINTEXT://redpanda:9092,OUTSIDE://localhost:29092
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.flink
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: jobmanager
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        parallelism.default: 1
+        taskmanager.numberOfTaskSlots: 12
+    volumes:
+      - ./src:/opt/src
+
+  taskmanager:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.flink
+    command: taskmanager
+    depends_on:
+      - jobmanager
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: jobmanager
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        parallelism.default: 1
+        taskmanager.numberOfTaskSlots: 12
+    volumes:
+      - ./src:/opt/src
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  kestra:
+    image: kestra/kestra:latest
+    container_name: kestra
+    user: "0:0"
+    command: server standalone
+    ports:
+      - "8082:8080"
+    environment:
+      KESTRA_CONFIGURATION: |
+        kestra:
+          server:
+            basicAuth:
+              enabled: false
+
+          local-files:
+            enabled: true
+            allowed-paths:
+              - /workspace
+
+          plugins:
+            configurations:
+              - type: io.kestra.plugin.scripts.runner.docker.Docker
+                values:
+                  volume-enabled: true
+
+          repository:
+            type: memory
+
+          queue:
+            type: memory
+
+          storage:
+            type: local
+            local:
+              base-path: "/tmp/kestra-storage"
+    volumes:
+      - ./:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  kestra-init:
+    image: curlimages/curl:8.12.1
+    depends_on:
+      - kestra
+    restart: "no"
+    entrypoint:
+      - sh
+      - -ec
+    command:
+      - >-
+        until curl -sf http://kestra:8080/api/v1/configs >/dev/null; do sleep 2; done;
+        curl -sf -X POST http://kestra:8080/api/v1/main/basicAuth
+        -H 'Content-Type: application/json'
+        -d '{"uid":"codex-bootstrap","username":"admin@admin.com","password":"Admin@12345"}' || true;
+        curl -sf -X POST http://kestra:8080/api/v1/main/flows
+        -H 'Content-Type: application/x-yaml'
+        -H 'Cookie: BASIC_AUTH=YWRtaW5AYWRtaW4uY29tOkFkbWluQDEyMzQ1'
+        --data-binary @/flows/streaming-pipeline.yaml
+        || curl -sf -X POST http://kestra:8080/api/v1/main/flows/de.zoomcamp
+        -H 'Content-Type: application/x-yaml'
+        -H 'Cookie: BASIC_AUTH=YWRtaW5AYWRtaW4uY29tOkFkbWluQDEyMzQ1'
+        --data-binary @/flows/streaming-pipeline.yaml
+    volumes:
+      - ./kestra:/flows:ro
+  
+  producer:
+    build:
+      context: .
+      dockerfile: src/producer/Dockerfile
+    container_name: producer
+    volumes:
+      - ./src:/app
+    working_dir: /app/producer
+    command: tail -f /dev/null
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.streamlit
+    depends_on:
+      - postgres
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./src/dashboard:/app
+
+volumes:
+  redpanda_data:
+  postgres_data:

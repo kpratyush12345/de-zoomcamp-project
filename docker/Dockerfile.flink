@@ -1,0 +1,25 @@
+FROM flink:1.17-scala_2.12
+
+# Install Python + JDK + build tools
+RUN apt-get update && \
+    apt-get install -y python3 python3-pip openjdk-11-jdk build-essential && \
+    ln -s /usr/bin/python3 /usr/bin/python
+
+# Set JAVA_HOME properly
+ENV JAVA_HOME=/usr/lib/jvm/java-11-openjdk-arm64
+ENV PATH=$JAVA_HOME/bin:$PATH
+
+# Install PyFlink
+RUN pip3 install apache-flink==1.17.0 pandas
+
+# Kafka connector
+RUN wget -P /opt/flink/lib \
+https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/1.17.0/flink-sql-connector-kafka-1.17.0.jar
+
+# JDBC connector
+RUN wget -P /opt/flink/lib \
+https://repo1.maven.org/maven2/org/apache/flink/flink-connector-jdbc/3.1.2-1.17/flink-connector-jdbc-3.1.2-1.17.jar
+
+# Postgres driver
+RUN wget -P /opt/flink/lib \
+https://jdbc.postgresql.org/download/postgresql-42.6.0.jar

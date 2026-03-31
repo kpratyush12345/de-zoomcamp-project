@@ -1,0 +1,263 @@
+id: streaming-pipeline
+namespace: de.zoomcamp
+
+tasks:
+  - id: create_table
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: postgres:15
+    commands:
+      - |
+        PGPASSWORD=postgres psql -h postgres -U postgres -d postgres -c "
+        CREATE TABLE IF NOT EXISTS accidents_by_city (
+            city TEXT PRIMARY KEY,
+            accident_count BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_severity (
+            accident_severity TEXT PRIMARY KEY,
+            accident_count BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_cause (
+            cause TEXT PRIMARY KEY,
+            accident_count BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_hour (
+            hour INT PRIMARY KEY,
+            accident_count BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_weather (
+            weather TEXT PRIMARY KEY,
+            accident_count BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_state (
+            state TEXT PRIMARY KEY,
+            accident_count BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_city_daily (
+            window_start TIMESTAMP NOT NULL,
+            window_end TIMESTAMP NOT NULL,
+            city TEXT NOT NULL,
+            accident_count BIGINT,
+            PRIMARY KEY (window_start, city)
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_severity_daily (
+            window_start TIMESTAMP NOT NULL,
+            window_end TIMESTAMP NOT NULL,
+            accident_severity TEXT NOT NULL,
+            accident_count BIGINT,
+            PRIMARY KEY (window_start, accident_severity)
+        );
+        CREATE TABLE IF NOT EXISTS accidents_by_weather_6h (
+            window_start TIMESTAMP NOT NULL,
+            window_end TIMESTAMP NOT NULL,
+            weather TEXT NOT NULL,
+            accident_count BIGINT,
+            PRIMARY KEY (window_start, weather)
+        );"
+
+  - id: data_quality_check
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: python:3.12
+    inputFiles:
+      accidents.csv: file:///workspace/data/accidents.csv
+    commands:
+      - |
+        python - <<'PY'
+        import csv
+        import sys
+
+        required_columns = [
+            "accident_id",
+            "city",
+            "state",
+            "date",
+            "time",
+            "hour",
+            "weather",
+            "cause",
+            "accident_severity",
+        ]
+        allowed_severities = {"minor", "major", "fatal"}
+        rows = list(csv.DictReader(open("accidents.csv", newline="", encoding="utf-8")))
+
+        missing_columns = [column for column in required_columns if column not in rows[0]]
+        if missing_columns:
+            print(f"Missing required columns: {missing_columns}")
+            sys.exit(1)
+
+        invalid_rows = []
+        duplicate_ids = set()
+        seen_ids = set()
+
+        for line_number, row in enumerate(rows, start=2):
+            accident_id = row["accident_id"].strip()
+            city = row["city"].strip()
+            state = row["state"].strip()
+            date = row["date"].strip()
+            time = row["time"].strip()
+            weather = row["weather"].strip()
+            cause = row["cause"].strip()
+            severity = row["accident_severity"].strip().lower()
+
+            if not all([accident_id, city, state, date, time, weather, cause, severity]):
+                invalid_rows.append(f"line {line_number}: empty required field")
+                continue
+
+            if accident_id in seen_ids:
+                duplicate_ids.add(accident_id)
+            seen_ids.add(accident_id)
+
+            try:
+                hour = int(row["hour"])
+                if hour < 0 or hour > 23:
+                    invalid_rows.append(f"line {line_number}: hour {hour} out of range")
+            except ValueError:
+                invalid_rows.append(f"line {line_number}: invalid hour {row['hour']}")
+
+            if severity not in allowed_severities:
+                invalid_rows.append(f"line {line_number}: invalid severity {severity}")
+
+        if duplicate_ids:
+            invalid_rows.append(f"duplicate accident_id values: {sorted(duplicate_ids)[:10]}")
+
+        if invalid_rows:
+            print("Data quality check failed")
+            for issue in invalid_rows[:20]:
+                print(issue)
+            sys.exit(1)
+
+        print(f"Data quality check passed for {len(rows)} rows")
+        PY
+
+  - id: create_kafka_topic
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: redpandadata/redpanda:v25.3.9
+    commands:
+      - rpk topic create accidents --brokers redpanda:9092 || true
+
+  - id: run_producer
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: python:3.12
+    env:
+      KAFKA_BROKER: redpanda:9092
+      ACCIDENTS_CSV_PATH: accidents.csv
+      ACCIDENTS_TOPIC: accidents
+      PRODUCER_SLEEP_SECONDS: "0"
+      PRODUCER_LOG_EVERY: "1000"
+    beforeCommands:
+      - pip install kafka-python pandas
+    inputFiles:
+      producer_accidents.py: file:///workspace/src/producer/producer_accidents.py
+      accidents.csv: file:///workspace/data/accidents.csv
+    commands:
+      - python "{{ workingDir }}/producer_accidents.py"
+
+  - id: stop_existing_flink_jobs
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: de-zoomcamp-project-1-jobmanager
+    commands:
+      - |
+        python - <<'PY'
+        import json
+        import urllib.request
+
+        overview = json.load(urllib.request.urlopen("http://jobmanager:8081/jobs/overview"))
+        running_jobs = [job["jid"] for job in overview.get("jobs", []) if job.get("state") == "RUNNING"]
+
+        if not running_jobs:
+            print("No running Flink jobs to cancel")
+        else:
+            for job_id in running_jobs:
+                req = urllib.request.Request(
+                    f"http://jobmanager:8081/jobs/{job_id}",
+                    method="PATCH",
+                )
+                with urllib.request.urlopen(req) as response:
+                    print(f"Cancelled Flink job {job_id} with status {response.status}")
+        PY
+
+  - id: run_flink_job
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: de-zoomcamp-project-1-jobmanager
+    env:
+      KAFKA_BROKER: redpanda:9092
+      ACCIDENTS_TOPIC: accidents
+      POSTGRES_URL: jdbc:postgresql://postgres:5432/postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    inputFiles:
+      flink_job.py: file:///workspace/src/flink/flink_job.py
+    commands:
+      - flink run -d -m jobmanager:8081 -py "{{ workingDir }}/flink_job.py"
+
+  - id: validate_output
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      networkMode: de-zoomcamp-project-1_default
+      pullPolicy: IF_NOT_PRESENT
+    containerImage: postgres:15
+    commands:
+      - |
+        for attempt in $(seq 1 30); do
+          counts=$(PGPASSWORD=postgres psql -h postgres -U postgres -d postgres -t -A -F ',' -c "
+          SELECT
+            (SELECT COUNT(*) FROM accidents_by_city),
+            (SELECT COUNT(*) FROM accidents_by_severity),
+            (SELECT COUNT(*) FROM accidents_by_cause),
+            (SELECT COUNT(*) FROM accidents_by_hour),
+            (SELECT COUNT(*) FROM accidents_by_weather),
+            (SELECT COUNT(*) FROM accidents_by_state),
+            (SELECT COUNT(*) FROM accidents_by_city_daily),
+            (SELECT COUNT(*) FROM accidents_by_severity_daily),
+            (SELECT COUNT(*) FROM accidents_by_weather_6h);
+          ")
+          city_count=$(echo "${counts}" | cut -d',' -f1)
+          severity_count=$(echo "${counts}" | cut -d',' -f2)
+          cause_count=$(echo "${counts}" | cut -d',' -f3)
+          hour_count=$(echo "${counts}" | cut -d',' -f4)
+          weather_count=$(echo "${counts}" | cut -d',' -f5)
+          state_count=$(echo "${counts}" | cut -d',' -f6)
+          city_daily_count=$(echo "${counts}" | cut -d',' -f7)
+          severity_daily_count=$(echo "${counts}" | cut -d',' -f8)
+          weather_6h_count=$(echo "${counts}" | cut -d',' -f9)
+          if [ "${city_count:-0}" -gt 0 ] &&
+             [ "${severity_count:-0}" -gt 0 ] &&
+             [ "${cause_count:-0}" -gt 0 ] &&
+             [ "${hour_count:-0}" -gt 0 ] &&
+             [ "${weather_count:-0}" -gt 0 ] &&
+             [ "${state_count:-0}" -gt 0 ] &&
+             [ "${city_daily_count:-0}" -gt 0 ] &&
+             [ "${severity_daily_count:-0}" -gt 0 ] &&
+             [ "${weather_6h_count:-0}" -gt 0 ]; then
+            echo "Validation passed: city=${city_count}, severity=${severity_count}, cause=${cause_count}, hour=${hour_count}, weather=${weather_count}, state=${state_count}, city_daily=${city_daily_count}, severity_daily=${severity_daily_count}, weather_6h=${weather_6h_count}"
+            exit 0
+          fi
+          echo "Waiting for Flink output... attempt ${attempt}/30 counts=${counts}"
+          sleep 2
+        done
+        echo "Validation failed: one or more aggregation tables are still empty"
+        exit 1
